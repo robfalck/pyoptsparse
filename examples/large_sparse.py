@@ -38,7 +38,7 @@ def sens(xdict, funcs):
             "z": 3 * np.ones(2 * N),
         },
         "con1": {
-            "x": 2.05 * x * (x * x) ** 0.025,
+            "x": 1 + 2.05e-3 * x * (x * x) ** 0.025,
         },
         "con2": {
             "x": 4 * x**3,
@@ -54,11 +54,36 @@ def sens(xdict, funcs):
     return funcsSens, False
 
 
-def large_sparse(optimizer="SNOPT", optOptions=None):
+def hessDiagonals(xdict, sigma, lambdas):
+    """Diagonals of the Hessian of the Lagrangian, which has no other nonzeros"""
+    x = xdict["x"]
+    return {
+        "x": 2 * sigma + lambdas["con1"] * 2.05 * 1.05e-3 * abs(x) ** 0.05 + lambdas["con2"] * 12 * x**2,
+        "y": 4 * sigma * np.ones(N),
+        "z": 2 * lambdas["con2"] * np.ones(2 * N),
+    }
+
+
+def diagonalBlock(values):
+    n = len(values)
+    return {"coo": [np.arange(n), np.arange(n), values], "shape": [n, n]}
+
+
+def hess(xdict, funcs, sigma, lambdas):
+    diagonals = hessDiagonals(xdict, sigma, lambdas)
+    return {dv: {dv: diagonalBlock(diagonals[dv])} for dv in diagonals}, False
+
+
+def hessvec(xdict, funcs, sigma, lambdas, vdict):
+    diagonals = hessDiagonals(xdict, sigma, lambdas)
+    return {dv: diagonals[dv] * vdict[dv] for dv in diagonals}, False
+
+
+def large_sparse(optimizer="SNOPT", optOptions=None, hess=None, hessvec=None):
     opt_options = {} if optOptions is None else optOptions
 
     # Optimization Object
-    optProb = Optimization("large and sparse", objfunc)
+    optProb = Optimization("large and sparse", objfunc, hess=hess, hessvec=hessvec)
 
     # Design Variables
     optProb.addVar("x", lower=-100, upper=150, value=0)
@@ -77,6 +102,11 @@ def large_sparse(optimizer="SNOPT", optOptions=None):
         jac={"x": np.ones((N, 1)), "y": sparse.spdiags(np.ones(N), 0, N, N)},
     )
     optProb.addObj("obj")
+    # Sparsity of the Hessian. The blocks that are not declared are zero.
+    if hess is not None:
+        optProb.addHessianBlock("x", "x")
+        optProb.addHessianBlock("y", "y", sparsity=diagonalBlock(np.ones(N)))
+        optProb.addHessianBlock("z", "z", sparsity=diagonalBlock(np.ones(2 * N)))
     # Optimizer
     opt = OPT(optimizer, options=opt_options)
     optProb.printSparsity()
@@ -87,9 +117,26 @@ def large_sparse(optimizer="SNOPT", optOptions=None):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--opt", help="optimizer", type=str, default="SNOPT")
+    parser.add_argument(
+        "--hess",
+        help="use Hessians (IPOPT, Uno) or Hessian-vector products (Uno)",
+        type=str,
+        choices=["hess", "hessvec"],
+    )
     args = parser.parse_args()
     optOptions = {}
-    opt, optProb = large_sparse(args.opt, optOptions)
+    if args.hess == "hess" and args.opt.lower() == "ipopt":
+        # Avoid running out of memory in the linear solver
+        optOptions["mumps_pivtol"] = 1e-8
+    elif args.hess == "hessvec" and args.opt.lower() == "uno":
+        # The ipopt preset, which Uno may pick for large problems, cannot use Hessian-vector products
+        optOptions["preset"] = "filtersqp"
+    opt, optProb = large_sparse(
+        args.opt,
+        optOptions,
+        hess=hess if args.hess == "hess" else None,
+        hessvec=hessvec if args.hess == "hessvec" else None,
+    )
 
     # Solution
     sol = opt(optProb, sens=sens)

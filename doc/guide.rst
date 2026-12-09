@@ -264,6 +264,63 @@ For example, if the optimization problem has one objective ``obj``, two constrai
 
   {"obj": {"xvars": [1, 2, 3]}, "con": {"xvars": [[4, 5, 6], [7, 8, 9]]}}
 
+Second-Order Derivatives
+~~~~~~~~~~~~~~~~~~~~~~~~
+Some optimizers can use the Hessian of the Lagrangian instead of building a quasi-Newton approximation of it.
+Currently, these are :ref:`IPOPT <ipopt>`, which requires the full Hessian, and :ref:`Uno <uno>`, which can use either the full Hessian or Hessian-vector products.
+Other optimizers cannot use second-order information.
+
+Regardless of the optimizer, pyOptSparse presents the Lagrangian in user (unscaled) space as
+
+.. math::
+
+  L(x) = \sigma f(x) + \sum_j \lambda_j c_j(x)
+
+where the sum is over the nonlinear constraints only, since linear constraints do not contribute to the Hessian.
+pyOptSparse takes care of the design variable, objective, and constraint scaling, the constraint ordering, and the sign convention of each optimizer.
+
+The Hessian is given with the ``hess=`` argument, either when creating the ``Optimization`` object or when calling the optimizer, in the same way as ``sens=``.
+The function receives the design variables, the function values, the objective multiplier ``sigma``, and a dictionary of multipliers keyed by nonlinear constraint name.
+It returns a nested dictionary of Hessian blocks, keyed by design variable group, and optionally a fail flag:
+
+.. code-block:: python
+
+  def hess(xdict, funcs, sigma, lambdas):
+      x = xdict["xvars"]
+      H = sigma * hessian_of_objective(x) + lambdas["con"][0] * hessian_of_con0(x) + ...
+      return {"xvars": {"xvars": H}}, False
+
+
+  sol = opt(optProb, sens=sens, hess=hess)
+
+Since the Hessian is symmetric, each pair of design variable groups only needs to be returned once, and only the lower triangle of diagonal blocks is used.
+By default, the Hessian is assumed to be dense, which uses a lot of memory for problems with thousands of design variables.
+In that case, the row group of each block is the one that was added later, for example ``H["yvars"]["xvars"]``.
+For larger problems, declare the nonzero blocks and their sparsity with :meth:`~pyoptsparse.pyOpt_optimization.Optimization.addHessianBlock`, using the same matrix formats as the ``jac=`` argument of ``addConGroup``.
+Once any block is declared, all of the nonzero blocks must be declared.
+The others are assumed to be zero, and returning them raises an error:
+
+.. code-block:: python
+
+  optProb.addHessianBlock("xvars", "xvars", sparsity={"coo": [rows, cols, values], "shape": [n, n]})
+  optProb.addHessianBlock("yvars", "xvars")  # dense block
+
+All of the declared blocks must be returned, under the names they were declared with and with the declared entries in the same order.
+
+Alternatively, Hessian-vector products are given with the ``hessvec=`` argument.
+The function receives an additional dictionary ``vdict`` with the vector, and returns the product as a dictionary keyed by design variable group:
+
+.. code-block:: python
+
+  def hessvec(xdict, funcs, sigma, lambdas, vdict):
+      return {"xvars": H(xdict, sigma, lambdas) @ vdict["xvars"]}, False
+
+Both are used in ``examples/hs071.py`` (dense) and ``examples/large_sparse.py`` (sparse), with the ``--hess`` option.
+
+.. note::
+  Hessian evaluations and the blocks declared with ``addHessianBlock`` are not written to the history file.
+  When hot starting, the user functions are evaluated at each point where the Hessian is requested.
+
 
 Optimizer Instantiation
 +++++++++++++++++++++++

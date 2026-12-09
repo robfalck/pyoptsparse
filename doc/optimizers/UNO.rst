@@ -31,6 +31,14 @@ For complete and up-to-date information about all options, please refer to the `
 .. optionstable:: pyoptsparse.pyUno.pyUno.Uno
    :filename: UNO_options.yaml
 
+Second-Order Derivatives
+------------------------
+Uno can use the Hessian of the Lagrangian (``hess=``) or Hessian-vector products (``hessvec=``), see :doc:`/guide`.
+The ``hessian_model`` option defaults to ``exact``, which falls back to ``LBFGS`` if neither is given. Other values are unaffected.
+The ``ipopt`` preset requires the full Hessian, while the SQP presets can use either.
+If both are given, Uno decides which one to use.
+With only ``hessvec=``, the ``auto`` preset may pick ``ipopt`` for larger problems, in which case Uno uses L-BFGS instead of the products.
+
 Informs
 -------
 .. optionstable:: pyoptsparse.pyUno.pyUno.Uno

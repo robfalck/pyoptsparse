@@ -49,6 +49,9 @@ class IPOPT(Optimizer):
         # IPOPT needs Jacobians in coo format
         self.jacType = "coo"
 
+        # IPOPT can use the full Hessian of the Lagrangian, but not Hessian-vector products
+        self.supportsHess = True
+
         # List of pyIPOPT-specific options. We remove these from the list of options so these don't go into cyipopt.
         self.pythonOptions = ["save_major_iteration_variables"]
 
@@ -99,6 +102,8 @@ class IPOPT(Optimizer):
         storeHistory=None,
         hotStart=None,
         storeSens=True,
+        hess=None,
+        hessvec=None,
     ):
         """
         This is the main routine used to solve the optimization
@@ -147,12 +152,22 @@ class IPOPT(Optimizer):
         storeSens : bool
             Flag sepcifying if sensitivities are to be stored in hist.
             This is necessay for hot-starting only.
+
+        hess : python Function
+            Function that computes the Hessian of the Lagrangian.
+            See :class:`~pyoptsparse.pyOpt_optimization.Optimization` for the function signature. If not given, the value given to the Optimization object is used.
+            If no Hessian is given, or the ``hessian_approximation`` option is ``limited-memory``, IPOPT uses a limited-memory quasi-Newton approximation.
+            Note that IPOPT calls the Hessian with ``sigma=0`` during the feasibility restoration phase.
+
+        hessvec : python Function
+            Not supported by IPOPT, which requires the full Hessian.
         """
         self.startTime = time.time()
         self.callCounter = 0
         self.storeSens = storeSens
 
         self.userRequestedTermination = False
+        hessError = None
 
         if len(optProb.constraints) == 0:
             # If the user *actually* has an unconstrained problem,
@@ -166,6 +181,7 @@ class IPOPT(Optimizer):
         # Jacobian, in general can only do on root proc
         self.optProb = optProb
         self.optProb.finalize()
+        self._setHess(hess, hessvec)
         # Set history/hotstart
         self._setHistory(storeHistory, hotStart)
         self._setInitialCacheValues()
@@ -208,6 +224,14 @@ class IPOPT(Optimizer):
                 jac["coo"][IROW].copy().astype("int_"),
                 jac["coo"][ICOL].copy().astype("int_"),
             )
+            # IPOPT's default for hessian_approximation is exact
+            hessApprox = self.options.get("hessian_approximation", "exact")
+            useHess = self.hess is not None and hessApprox.lower() == "exact"
+            if useHess:
+                hessStruct = (
+                    self.optProb.hessRows.copy().astype("int_"),
+                    self.optProb.hessCols.copy().astype("int_"),
+                )
 
             class CyIPOPTProblem(cyipopt.Problem):
                 # Define the 4 call back functions that ipopt needs:
@@ -245,6 +269,29 @@ class IPOPT(Optimizer):
 
                 def jacobianstructure(_):
                     return copy.deepcopy(matStruct)
+
+                # cyipopt uses the exact Hessian only if these methods exist, and otherwise
+                # sets hessian_approximation to limited-memory, so only define them when needed.
+                if useHess:
+
+                    def hessianstructure(_):
+                        return copy.deepcopy(hessStruct)
+
+                    def hessian(_, x, lagrange, obj_factor):
+                        # IPOPT uses the convention L = obj_factor*f + lagrange^T g
+                        try:
+                            hvals, fail = self._masterHess(x, obj_factor, lagrange)
+                        except Exception as e:
+                            # Errors raised here don't reach the user, so raise it after the solve. This one
+                            # stops IPOPT without any more function calls.
+                            nonlocal hessError
+                            hessError = e
+                            raise cyipopt.CyIpoptEvaluationError() from e
+                        if fail == 1:
+                            hvals = np.full_like(hvals, np.nan)
+                        elif fail == 2:
+                            self.userRequestedTermination = True
+                        return hvals.copy()
 
                 # Define intermediate callback. If this method returns false,
                 # Ipopt will terminate with the User_Requested_Stop status.
@@ -322,6 +369,9 @@ class IPOPT(Optimizer):
                 self.hist.writeData("metadata", self.metadata)
                 self.hist.close()
 
+            if hessError is not None:
+                raise hessError
+
             # Store optimizer exit condition and message
             sol_inform = SolutionInform.from_informs(self.informs, info["status"])
 
@@ -350,4 +400,7 @@ class IPOPT(Optimizer):
             # skip pyIPOPT-specific options
             if name in self.pythonOptions:
                 continue
+            if name == "hessian_approximation" and value.lower() == "exact" and self.hess is None:
+                # Without a Hessian, IPOPT can only use the limited-memory approximation
+                value = "limited-memory"
             nlp.add_option(name, value)

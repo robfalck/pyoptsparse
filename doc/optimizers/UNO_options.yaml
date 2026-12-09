@@ -141,8 +141,9 @@ hessian_model:
   desc: |
     One of ``exact``, ``LBFGS``, ``LSR1``, ``identity``, ``zero``.
 
-    The default in pyOptSParse is ``LBFGS`` to prevent a fallback
-    to ``LSR1`` in trust region methods.
+    The default in pyOptSparse is ``exact``. If neither ``hess=`` nor ``hessvec=`` is
+    given, ``exact`` falls back to ``LBFGS`` to prevent a fallback to ``LSR1`` in trust
+    region methods. Other values are passed to Uno unchanged.
 
 # Globalization Strategy Options
 armijo_decrease_fraction:
