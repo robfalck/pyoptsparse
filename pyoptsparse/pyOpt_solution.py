@@ -65,6 +65,7 @@ class Solution(Optimization):
         self.variables = copy.deepcopy(optProb.variables)
         self.constraints = copy.deepcopy(optProb.constraints)
         self.objectives = copy.deepcopy(optProb.objectives)
+        self.hessBlocks = copy.deepcopy(getattr(optProb, "hessBlocks", {}))
         xopt = optProb._mapXtoOpt(optProb.processXtoVec(xStar))
         # Now set the x-values:
         i = 0
@@ -86,6 +87,8 @@ class Solution(Optimization):
         self.userSensTime = info["userSensTime"]
         self.userObjCalls = info["userObjCalls"]
         self.userSensCalls = info["userSensCalls"]
+        self.userHessTime = info.get("userHessTime", 0.0)
+        self.userHessCalls = info.get("userHessCalls", 0)
         self.interfaceTime = info["interfaceTime"]
         self.optCodeTime = info["optCodeTime"]
         self.optInform = optInform

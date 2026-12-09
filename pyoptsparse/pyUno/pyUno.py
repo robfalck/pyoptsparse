@@ -37,6 +37,10 @@ class Uno(Optimizer):
     Uses the ``unopy`` Python bindings to the Uno unified nonlinear optimizer.
     """
 
+    # Uno can use both the full Hessian of the Lagrangian and Hessian-vector products
+    supportsHess = True
+    supportsHessvec = True
+
     def __init__(self, raiseError=True, options=None):
         """
         Uno Optimizer Class Initialization.
@@ -142,7 +146,7 @@ class Uno(Optimizer):
             "residual_scaling_threshold": [float, 100.0],
             "protect_actual_reduction_against_roundoff": [bool, False],
             "protected_actual_reduction_macheps_coefficient": [float, 10.0],
-            "hessian_model": [str, "LBFGS"],
+            "hessian_model": [str, "auto"],
             "quasi_newton_memory_size": [int, 20],
             # Special options handled by the Python wrapper
             "logger_stream": [(TextIO, str, pathlib.Path), None],
@@ -159,6 +163,8 @@ class Uno(Optimizer):
         storeHistory=None,
         hotStart=None,
         storeSens=True,
+        hess=None,
+        hessvec=None,
     ):
         """
         This is the main routine used to solve the optimization problem.
@@ -206,6 +212,18 @@ class Uno(Optimizer):
         storeSens : bool
             Flag specifying if sensitivities are to be stored in hist.
             This is necessary for hot-starting only.
+
+        hess : str or python Function
+            Function that computes the Hessian of the Lagrangian, or 'FD' to approximate it with
+            finite differences of the gradients. See :class:`~pyoptsparse.pyOpt_optimization.Optimization`
+            for the function signature. If not given, the value given to the Optimization object is used.
+
+        hessvec : str or python Function
+            Function that computes Hessian-vector products of the Lagrangian, or 'FD' to approximate
+            them with finite differences of the gradients. See
+            :class:`~pyoptsparse.pyOpt_optimization.Optimization` for the function signature.
+            If not given, the value given to the Optimization object is used. The ``ipopt`` preset
+            requires the full Hessian (``hess``). If both are given, Uno decides which one to use.
         """
         self.startTime = time.time()
         self.callCounter = 0
@@ -227,6 +245,12 @@ class Uno(Optimizer):
         self._setInitialCacheValues()
         blx, bux, xs = self._assembleContinuousVariables()
         self._setSens(sens, sensStep, sensMode)
+        self._setHess(hess, hessvec)
+        if self.hess is None and self.hessvec is not None and self.getOption("preset") == "ipopt":
+            raise ValueError(
+                "The Uno 'ipopt' preset requires the full Hessian of the Lagrangian (hess=) "
+                + "and cannot use Hessian-vector products (hessvec=)."
+            )
 
         # Determine the sparsity structure of the full Jacobian
         gcon = {}
@@ -295,6 +319,25 @@ class Uno(Optimizer):
                     self._userRequestedTermination = True
                     raise _UserTerminationError("User requested termination.")
                 jac_val[:] = gcon_vals
+
+            # Second-order callbacks. Uno uses the convention L = rho*f - y^T c by default,
+            # so the multipliers are negated for pyOptSparse's convention L = sigma*f + lam^T c.
+            def _checkHessFail(fail):
+                if fail == 1:
+                    raise ValueError("Hessian evaluation failed.")
+                elif fail == 2:
+                    self._userRequestedTermination = True
+                    raise _UserTerminationError("User requested termination.")
+
+            def _lagrangianHessian(x, objective_multiplier, multipliers, hessian_values):
+                hvals, fail = self._masterHess(x, objective_multiplier, -np.asarray(multipliers))
+                _checkHessFail(fail)
+                hessian_values[:] = hvals
+
+            def _lagrangianHessianOperator(x, evaluate_at_x, objective_multiplier, multipliers, vector, result):
+                hv, fail = self._masterHess(x, objective_multiplier, -np.asarray(multipliers), v=np.asarray(vector))
+                _checkHessFail(fail)
+                result[:] = hv
 
             # Major-iteration callback: fired once per accepted iterate by Uno's outer loop,
             # not on line-search / trust-region trial points. Mirrors _snstop in pySNOPT.
@@ -372,6 +415,17 @@ class Uno(Optimizer):
                 col_indices,
                 _jacobian,
             )
+
+            if self.hess is not None:
+                model.set_lagrangian_hessian(
+                    len(self.optProb.hessRows),
+                    "L",
+                    self.optProb.hessRows.astype("int_"),
+                    self.optProb.hessCols.astype("int_"),
+                    _lagrangianHessian,
+                )
+            if self.hessvec is not None:
+                model.set_lagrangian_hessian_operator(_lagrangianHessianOperator)
 
             model.set_initial_primal_iterate(xs)
 
@@ -451,4 +505,8 @@ class Uno(Optimizer):
             # skip the options we handle externally
             if name in self.pythonOptions:
                 continue
+            if name == "hessian_model" and value == "auto":
+                # Use the exact Hessian when one is given, and otherwise LBFGS, which prevents a
+                # fallback to LSR1 in trust region methods
+                value = "exact" if (self.hess is not None or self.hessvec is not None) else "LBFGS"
             solver.set_option(name, value)

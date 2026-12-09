@@ -19,6 +19,7 @@ import numpy.typing as npt
 from .pyOpt_MPI import MPI
 from .pyOpt_error import pyOptSparseWarning
 from .pyOpt_gradient import Gradient
+from .pyOpt_hessian import FDHessian, unpackUserReturn
 from .pyOpt_history import History
 from .pyOpt_optimization import Optimization
 from .pyOpt_solution import Solution
@@ -28,6 +29,11 @@ from .pyOpt_utils import EPS, IDATA, INFINITY, convertToCOO, convertToDense, ext
 
 
 class Optimizer(BaseSolver):
+    # Whether the optimizer can use the full Hessian of the Lagrangian (hess=) or
+    # Hessian-vector products (hessvec=). Optimizers that can use them override these.
+    supportsHess: bool = False
+    supportsHessvec: bool = False
+
     def __init__(
         self,
         name: str,
@@ -73,6 +79,9 @@ class Optimizer(BaseSolver):
         self.callCounter = 0  # counts all function calls (fobj, fcon, gobj, gcon)
         self.iterCounter = -1  # counts iteration(new x point)
         self.sens: Callable | Gradient | None = None
+        self.hess: Callable | str | None = None
+        self.hessvec: Callable | str | None = None
+        self._fdHess: FDHessian | None = None
         self.optProb: Optimization
         self.version: str | None = version
 
@@ -85,6 +94,8 @@ class Optimizer(BaseSolver):
         self.interfaceTime: float = 0.0
         self.userObjCalls: int = 0
         self.userSensCalls: int = 0
+        self.userHessTime: float = 0.0
+        self.userHessCalls: int = 0
         self.storeSens: bool = True
 
         # Cache storage
@@ -108,6 +119,8 @@ class Optimizer(BaseSolver):
         self.interfaceTime = 0.0
         self.userObjCalls = 0
         self.userSensCalls = 0
+        self.userHessTime = 0.0
+        self.userHessCalls = 0
 
     def _setSens(self, sens: str | Callable | None, sensStep: float | complex | None, sensMode: str) -> None:
         """
@@ -148,6 +161,83 @@ class Optimizer(BaseSolver):
             raise ValueError(
                 "Unknown value given for sens. Must be one of [None,'FD','FDR','CD','CDR','CS'] or a python function handle"
             )
+
+        # Optimizers that can use second-order information handle it in _setHess()
+        # getattr, since an Optimization object unpickled from an older history file lacks these
+        if not (self.supportsHess or self.supportsHessvec) and (
+            getattr(self.optProb, "hess", None) is not None or getattr(self.optProb, "hessvec", None) is not None
+        ):
+            pyOptSparseWarning(
+                f"{self.name} cannot use second-order information, so the Hessian given with hess or hessvec is ignored."
+            )
+
+    def _setHess(self, hess: str | Callable | None, hessvec: str | Callable | None) -> None:
+        """
+        Common function to set up the Hessian of the Lagrangian, or Hessian-vector products.
+        This must be called after _setSens() and after the optimization problem is finalized.
+
+        Parameters
+        ----------
+        hess : str, callable, or None
+            Function that computes the Hessian of the Lagrangian, or 'FD'. If None, use the value
+            given to the Optimization object.
+
+        hessvec : str, callable, or None
+            Function that computes Hessian-vector products of the Lagrangian, or 'FD'. If None,
+            use the value given to the Optimization object.
+        """
+        if hess is None:
+            hess = getattr(self.optProb, "hess", None)
+        if hessvec is None:
+            hessvec = getattr(self.optProb, "hessvec", None)
+
+        def check(value, argName):
+            if value is None or callable(value):
+                return value
+            if isinstance(value, str) and value.lower() == "fd":
+                return "fd"
+            raise ValueError(f"Unknown value given for {argName}. Must be 'FD', a python function handle, or None.")
+
+        hess = check(hess, "hess")
+        hessvec = check(hessvec, "hessvec")
+        self.hess = None
+        self.hessvec = None
+        self._fdHess = None
+
+        if hess is None and hessvec is None:
+            return
+
+        if not self.supportsHess and not self.supportsHessvec:
+            pyOptSparseWarning(
+                f"{self.name} cannot use second-order information, so the Hessian given with hess or hessvec is ignored."
+            )
+            return
+
+        if hessvec is not None and not self.supportsHessvec:
+            if hess is None:
+                raise ValueError(
+                    f"{self.name} requires the full Hessian of the Lagrangian and cannot use Hessian-vector products. "
+                    + "Use hess= instead of hessvec=."
+                )
+            pyOptSparseWarning(f"{self.name} cannot use Hessian-vector products, so hessvec is ignored.")
+            hessvec = None
+
+        if hess is not None and not self.supportsHess:
+            pyOptSparseWarning(f"{self.name} cannot use the full Hessian of the Lagrangian, so hess is ignored.")
+            hess = None
+
+        if self.optProb.nObj != 1:
+            raise ValueError("The Hessian of the Lagrangian can only be used with a single objective.")
+
+        if "fd" in (hess, hessvec) and self.sens is None:
+            raise ValueError("Finite-difference Hessians require a sensitivity function, given with sens.")
+
+        self.hess = hess
+        self.hessvec = hessvec
+        if "fd" in (hess, hessvec):
+            self._fdHess = FDHessian(self)
+        if hess is not None:
+            self.optProb._finalizeHessian()
 
     def _setHistory(self, storeHistory: str | None, hotStart: str | None) -> None:
         """
@@ -293,8 +383,10 @@ class Optimizer(BaseSolver):
                             if "gcon" in evaluate:
                                 returns.append(gcon)
 
-                        # Cache x because the iteration counter need this
+                        # Cache x because the iteration counter need this. The cached user functions
+                        # no longer correspond to x, so drop them.
                         self.cache["x"] = x.copy()
+                        self.cache.pop("funcs", None)
 
                         # We can now safely increment the call counter
                         self.callCounter += 1
@@ -631,6 +723,8 @@ class Optimizer(BaseSolver):
                 optProb = copy.copy(self.optProb)
                 optProb.objFun = None
                 optProb.sens = None
+                optProb.hess = None
+                optProb.hessvec = None
                 self.hist.writeData("optProb", optProb)
 
         # Write history if necessary
@@ -644,6 +738,123 @@ class Optimizer(BaseSolver):
         returns.append(masterFail)
 
         return returns
+
+    def _masterHess(
+        self,
+        x: npt.NDArray[np.floating],
+        sigma: float,
+        lam: npt.NDArray[np.floating],
+        v: npt.NDArray[np.floating] | None = None,
+    ) -> list[Any]:
+        """
+        This is the counterpart of _masterFunc for second-order information, which
+        optimizers call to get the Hessian of the Lagrangian or Hessian-vector products.
+        Everything here is in optimizer space.
+
+        The Lagrangian follows the convention L = sigma*f + lam^T c, where f and c are the
+        objective and constraints as seen by the optimizer. Optimizers with a different
+        sign convention must flip the sign of the multipliers before calling this function.
+
+        Hessian evaluations are not written to the history file and do not increment the
+        call counter, so they do not affect hot starts.
+
+        Parameters
+        ----------
+        x : array
+            The raw x-array data from the optimizer
+        sigma : float
+            Objective multiplier
+        lam : array
+            Constraint multipliers in the optimizer ordering
+        v : array, optional
+            If given, return the Hessian-vector product with v instead of the Hessian
+
+        Returns
+        -------
+        result : array
+            The Hessian values in the (optProb.hessRows, optProb.hessCols) lower-triangle
+            structure, or the Hessian-vector product if v is given.
+        fail : int
+            The fail flag
+        """
+        timeA = time.time()
+
+        # Increment iteration counter if x is a new point
+        if not np.isclose(x, self.cache["x"], atol=EPS, rtol=EPS).all():
+            self.iterCounter += 1
+
+        # The root proc decides whether the user functions must be evaluated, so all procs agree
+        needFuncs = (not np.isclose(x, self.cache["x"], atol=EPS, rtol=EPS).all()) or "funcs" not in self.cache
+        args = [x, sigma, lam, v, needFuncs]
+
+        # Broadcast the type of call (1 means Hessian call) and the arguments
+        self.optProb.comm.bcast(1, root=0)
+        self.optProb.comm.bcast(args)
+
+        result = self._masterHess2(*args)
+        self.interfaceTime += time.time() - timeA
+        return result
+
+    def _masterHess2(
+        self,
+        x: npt.NDArray[np.floating],
+        sigma: float,
+        lam: npt.NDArray[np.floating],
+        v: npt.NDArray[np.floating] | None,
+        needFuncs: bool,
+    ) -> list[Any]:
+        """
+        Another shell function, called on all the processors, that does the actual Hessian evaluation.
+        """
+        masterFail = 0
+        if needFuncs:
+            # Evaluate the user functions at x without writing to the history file. We
+            # *don't* count that extra call, since that would change the call numbering.
+            # Dropping the cached functions first makes every proc evaluate them, even if
+            # its own cache happens to match x.
+            self.cache.pop("funcs", None)
+            _, _, fail = self._masterFunc2(x, ["fobj", "fcon"], writeHist=False)
+            self.callCounter -= 1
+            masterFail = max(masterFail, fail)
+
+        useFD = (self.hess if v is None else self.hessvec) == "fd"
+        if useFD:
+            # The finite differences start from the gradient at x. Evaluating it through the
+            # cache means that later requests at x never call the user functions after the
+            # perturbed evaluations.
+            _, fail = self._masterFunc2(x, ["gobj"], writeHist=False)
+            self.callCounter -= 1
+            masterFail = max(masterFail, fail)
+
+        timeA = time.time()
+        if useFD:
+            funcsSens = self.cache["funcsSens"]
+            if v is None:
+                result, fail = self._fdHess.hessian(x, sigma, lam, funcsSens)
+            else:
+                result, fail = self._fdHess.hessvec(x, sigma, lam, v, funcsSens)
+        else:
+            optProb = self.optProb
+            xuser = optProb.processXtoDict(optProb._mapXtoUser(x))
+            objKey = next(iter(optProb.objectives))
+            sigmaUser = sigma * optProb.objectives[objKey].scale
+            lamUser = optProb._mapMultipliersToUser(lam)
+            funcs = self.cache["funcs"]
+            if v is None:
+                H, fail = unpackUserReturn(self.hess(xuser, funcs, sigmaUser, lamUser), "Hessian", "H")
+                result = optProb._mapHessianToOpt(optProb.processHessian(H))
+            else:
+                # The optimizer-space Hessian is D H D, with D = diag(invXScale)
+                vuser = optProb.processXtoDict(optProb.invXScale * v)
+                hv, fail = unpackUserReturn(
+                    self.hessvec(xuser, funcs, sigmaUser, lamUser, vuser), "Hessian-vector product", "Hv"
+                )
+                result = optProb.invXScale * optProb.processHessvec(hv)
+
+        self.userHessTime += time.time() - timeA
+        self.userHessCalls += 1
+        masterFail = max(masterFail, fail)
+        return [result, masterFail]
 
     def _internalEval(self, x: npt.NDArray[np.floating]) -> None:
         """
@@ -723,7 +934,10 @@ class Optimizer(BaseSolver):
 
             # Call the generic internal function. We don't care
             # about return values on these procs
-            self._masterFunc2(*info)
+            if mode == 1:
+                self._masterHess2(*info)
+            else:
+                self._masterFunc2(*info)
 
     def _setInitialCacheValues(self) -> None:
         """
@@ -834,7 +1048,9 @@ class Optimizer(BaseSolver):
             "userSensTime": self.userSensTime,
             "userObjCalls": self.userObjCalls,
             "userSensCalls": self.userSensCalls,
-            "interfaceTime": self.interfaceTime - self.userSensTime - self.userObjTime,
+            "userHessTime": self.userHessTime,
+            "userHessCalls": self.userHessCalls,
+            "interfaceTime": self.interfaceTime - self.userSensTime - self.userObjTime - self.userHessTime,
             "optCodeTime": optTime - self.interfaceTime,
         }
         sol = Solution(self.optProb, xStar, fStar, multipliers, solInform, info)

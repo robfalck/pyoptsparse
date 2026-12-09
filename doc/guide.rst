@@ -264,6 +264,60 @@ For example, if the optimization problem has one objective ``obj``, two constrai
 
   {"obj": {"xvars": [1, 2, 3]}, "con": {"xvars": [[4, 5, 6], [7, 8, 9]]}}
 
+Second-Order Derivatives
+~~~~~~~~~~~~~~~~~~~~~~~~
+Some optimizers can use the Hessian of the Lagrangian instead of building a quasi-Newton approximation of it.
+Currently, these are :ref:`IPOPT <ipopt>`, which requires the full Hessian, and :ref:`Uno <uno>`, which can use either the full Hessian or Hessian-vector products.
+Other optimizers ignore any second-order information with a warning.
+
+Regardless of the optimizer, pyOptSparse presents the Lagrangian in user (unscaled) space as
+
+.. math::
+
+  L(x) = \sigma f(x) + \sum_j \lambda_j c_j(x)
+
+where the sum is over the nonlinear constraints only, since linear constraints do not contribute to the Hessian.
+pyOptSparse takes care of the design variable, objective, and constraint scaling, the constraint ordering, and the sign convention of each optimizer.
+
+The Hessian is given with the ``hess=`` argument, either when creating the ``Optimization`` object or when calling the optimizer, in the same way as ``sens=``.
+The function receives the design variables, the function values, the objective multiplier ``sigma``, and a dictionary of multipliers keyed by nonlinear constraint name.
+It returns a nested dictionary of Hessian blocks, keyed by design variable group, and optionally a fail flag:
+
+.. code-block:: python
+
+  def hess(xdict, funcs, sigma, lambdas):
+      x = xdict["xvars"]
+      H = sigma * hessian_of_objective(x) + lambdas["con"][0] * hessian_of_con0(x) + ...
+      return {"xvars": {"xvars": H}}, False
+
+
+  sol = opt(optProb, sens=sens, hess=hess)
+
+Since the Hessian is symmetric, each pair of design variable groups only needs to be returned once, in either orientation.
+By default, the Hessian is assumed to be dense.
+For larger problems, declare the nonzero blocks and their sparsity with :meth:`~pyoptsparse.pyOpt_optimization.Optimization.addHessianBlock`, using the same matrix formats as the ``jac=`` argument of ``addConGroup``.
+Blocks that are not declared are assumed to be zero:
+
+.. code-block:: python
+
+  optProb.addHessianBlock("xvars", "xvars", sparsity={"coo": [rows, cols, values], "shape": [n, n]})
+  optProb.addHessianBlock("yvars", "xvars")  # dense block
+
+Alternatively, Hessian-vector products are given with the ``hessvec=`` argument.
+The function receives an additional dictionary ``vdict`` with the vector, and returns the product as a dictionary keyed by design variable group:
+
+.. code-block:: python
+
+  def hessvec(xdict, funcs, sigma, lambdas, vdict):
+      return {"xvars": H(xdict, sigma, lambdas) @ vdict["xvars"]}, False
+
+Both ``hess`` and ``hessvec`` also accept ``"FD"``, which approximates the second-order information with forward differences of the gradients given by ``sens``.
+Each Hessian-vector product costs one extra function and gradient evaluation, and the full Hessian costs one per design variable.
+
+.. note::
+  Hessian evaluations are not written to the history file.
+  When hot starting, the user functions are evaluated at each point where the Hessian is requested.
+
 
 Optimizer Instantiation
 +++++++++++++++++++++++

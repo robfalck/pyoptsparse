@@ -139,10 +139,12 @@ protected_actual_reduction_macheps_coefficient:
 # Ingredients
 hessian_model:
   desc: |
-    One of ``exact``, ``LBFGS``, ``LSR1``, ``identity``, ``zero``.
+    One of ``auto``, ``exact``, ``LBFGS``, ``LSR1``, ``identity``, ``zero``.
 
-    The default in pyOptSParse is ``LBFGS`` to prevent a fallback
-    to ``LSR1`` in trust region methods.
+    The default in pyOptSparse is ``auto``, which uses ``exact`` when the Hessian
+    of the Lagrangian or Hessian-vector products are given with ``hess=`` or
+    ``hessvec=``, and ``LBFGS`` otherwise, to prevent a fallback to ``LSR1``
+    in trust region methods.
 
 # Globalization Strategy Options
 armijo_decrease_fraction:

@@ -24,6 +24,9 @@ class IPOPT(Optimizer):
     IPOPT Optimizer Class - Inherited from Optimizer Abstract Class
     """
 
+    # IPOPT can use the full Hessian of the Lagrangian, but not Hessian-vector products
+    supportsHess = True
+
     def __init__(self, raiseError=True, options=None):
         """
         IPOPT Optimizer Class Initialization
@@ -99,6 +102,8 @@ class IPOPT(Optimizer):
         storeHistory=None,
         hotStart=None,
         storeSens=True,
+        hess=None,
+        hessvec=None,
     ):
         """
         This is the main routine used to solve the optimization
@@ -147,6 +152,16 @@ class IPOPT(Optimizer):
         storeSens : bool
             Flag sepcifying if sensitivities are to be stored in hist.
             This is necessay for hot-starting only.
+
+        hess : str or python Function
+            Function that computes the Hessian of the Lagrangian, or 'FD' to approximate it with
+            finite differences of the gradients. See :class:`~pyoptsparse.pyOpt_optimization.Optimization`
+            for the function signature. If not given, the value given to the Optimization object is used.
+            If no Hessian is given, IPOPT uses a limited-memory quasi-Newton approximation.
+            Note that IPOPT calls the Hessian with ``sigma=0`` during the feasibility restoration phase.
+
+        hessvec : str or python Function
+            Not supported by IPOPT, which requires the full Hessian.
         """
         self.startTime = time.time()
         self.callCounter = 0
@@ -171,6 +186,7 @@ class IPOPT(Optimizer):
         self._setInitialCacheValues()
         blx, bux, xs = self._assembleContinuousVariables()
         self._setSens(sens, sensStep, sensMode)
+        self._setHess(hess, hessvec)
 
         # Determine the sparsity structure of the full Jacobian
         # -----------------------------------------------------
@@ -208,6 +224,12 @@ class IPOPT(Optimizer):
                 jac["coo"][IROW].copy().astype("int_"),
                 jac["coo"][ICOL].copy().astype("int_"),
             )
+            useHess = self.hess is not None
+            if useHess:
+                hessStruct = (
+                    self.optProb.hessRows.copy().astype("int_"),
+                    self.optProb.hessCols.copy().astype("int_"),
+                )
 
             class CyIPOPTProblem(cyipopt.Problem):
                 # Define the 4 call back functions that ipopt needs:
@@ -245,6 +267,22 @@ class IPOPT(Optimizer):
 
                 def jacobianstructure(_):
                     return copy.deepcopy(matStruct)
+
+                # cyipopt uses the exact Hessian only if these methods exist, and otherwise
+                # sets hessian_approximation to limited-memory, so only define them when needed.
+                if useHess:
+
+                    def hessianstructure(_):
+                        return copy.deepcopy(hessStruct)
+
+                    def hessian(_, x, lagrange, obj_factor):
+                        # IPOPT uses the convention L = obj_factor*f + lagrange^T g
+                        hvals, fail = self._masterHess(x, obj_factor, lagrange)
+                        if fail == 1:
+                            hvals = np.full_like(hvals, np.nan)
+                        elif fail == 2:
+                            self.userRequestedTermination = True
+                        return hvals.copy()
 
                 # Define intermediate callback. If this method returns false,
                 # Ipopt will terminate with the User_Requested_Stop status.

@@ -9,7 +9,7 @@ import warnings
 # External modules
 import numpy as np
 import numpy.typing as npt
-from scipy.sparse import coo_matrix
+from scipy.sparse import coo_matrix, issparse
 from sqlitedict import SqliteDict
 
 # Local modules
@@ -33,8 +33,16 @@ from .pyOpt_variable import Variable
 
 
 class Optimization:
-    def __init__(self, name: str, objFun: Callable, comm=None, sens: str | Callable | None = None):
-        """
+    def __init__(
+        self,
+        name: str,
+        objFun: Callable,
+        comm=None,
+        sens: str | Callable | None = None,
+        hess: str | Callable | None = None,
+        hessvec: str | Callable | None = None,
+    ):
+        r"""
         The main purpose of this class is to describe the structure and
         potentially, sparsity pattern of an optimization problem.
 
@@ -54,10 +62,35 @@ class Optimization:
 
         sens : str or python Function.
             Specify method to compute sensitivities.
+
+        hess : str or python Function, optional
+            Specify how to compute the Hessian of the Lagrangian, for optimizers that can use it.
+            pyOptSparse always presents the Lagrangian in user (unscaled) space as
+
+            .. math::
+
+                L(x) = \sigma f(x) + \sum_j \lambda_j c_j(x)
+
+            where the sum is over the nonlinear constraints only. The function is called as
+            ``hess(xdict, funcs, sigma, lambdas)``, where ``lambdas`` is a dictionary of
+            multipliers keyed by nonlinear constraint name. It must return ``H`` or ``(H, fail)``,
+            where ``H`` is a nested dictionary ``{dvName1: {dvName2: block}}`` of Hessian blocks.
+            The sparsity of the Hessian is declared with :meth:`addHessianBlock`.
+            Use ``"FD"`` to approximate the Hessian with finite differences of the gradients.
+            ``None`` (default) lets the optimizer use its own quasi-Newton approximation.
+
+        hessvec : str or python Function, optional
+            Specify how to compute Hessian-vector products of the Lagrangian, for optimizers that
+            can use them. The function is called as ``hessvec(xdict, funcs, sigma, lambdas, vdict)``
+            and must return ``Hv`` or ``(Hv, fail)``, where ``Hv`` is a dictionary keyed by design
+            variable name. Use ``"FD"`` to approximate the products with finite differences of the
+            gradients.
         """
         self.name = name
         self.objFun = objFun
         self.sens = sens
+        self.hess = hess
+        self.hessvec = hessvec
         if comm is None:
             self.comm = MPI.COMM_WORLD
         else:
@@ -87,6 +120,12 @@ class Optimization:
 
         # Store the Jacobian conversion maps
         self._jac_map_coo_to_csr = None
+
+        # Hessian of the Lagrangian: declared blocks and the finalized lower-triangle structure
+        self.hessBlocks: OrderedDict = OrderedDict()
+        self.hessRows: npt.NDArray[np.integer] | None = None
+        self.hessCols: npt.NDArray[np.integer] | None = None
+        self._hessBlockMaps: dict | None = None
 
     def addVar(self, name: str, *args, **kwargs) -> None:
         """
@@ -464,6 +503,41 @@ class Optimization:
 
         # Simply add constraint object
         self.constraints[name] = Constraint(name, nCon, linear, wrt, jac, lower, upper, scale)
+
+    def addHessianBlock(self, dvRow: str, dvCol: str, sparsity=None) -> None:
+        """Declare a nonzero block of the Hessian of the Lagrangian.
+
+        The Hessian is symmetric, so each pair of design variable groups only needs to be declared once,
+        in either order. If no blocks are declared at all, the Hessian is assumed to be dense.
+        Any block that is not declared is assumed to be zero.
+
+        Parameters
+        ----------
+        dvRow : str
+            Name of the design variable group for the rows of the block.
+
+        dvCol : str
+            Name of the design variable group for the columns of the block.
+
+        sparsity : array or dict, optional
+            Sparsity pattern of the block, which must have shape ``(nRow, nCol)``. This uses the same
+            formats as the ``jac`` argument of :meth:`addConGroup`: a dense array or a pyOptSparse sparse
+            matrix. Only the location of the entries matters, not their values. If not given, the block
+            is assumed to be dense. For diagonal blocks (``dvRow == dvCol``), either the full symmetric
+            pattern or just one triangle may be given; pyOptSparse keeps a single entry per symmetric pair.
+
+        Notes
+        -----
+        When the Hessian function returns a block, its entries must follow the pattern declared here.
+        Sparse blocks must contain exactly the declared entries; dense blocks are sampled at the declared
+        locations. A block may be returned in either orientation, ``H[dvRow][dvCol]`` or its transpose
+        ``H[dvCol][dvRow]``.
+        """
+        if (dvRow, dvCol) in self.hessBlocks or (dvCol, dvRow) in self.hessBlocks:
+            raise KeyError(f"The Hessian block ('{dvRow}', '{dvCol}') has already been declared.")
+        self.finalized = False
+        self._hessBlockMaps = None
+        self.hessBlocks[(dvRow, dvCol)] = None if sparsity is None else convertToCOO(sparsity)
 
     def getDVs(self) -> Dict1DType:
         """
@@ -1520,6 +1594,255 @@ class Optimization:
         self._mapConJactoOpt(gcon)
 
         return gcon
+
+    def _finalizeHessian(self) -> None:
+        """
+        Build the global lower-triangle COO structure of the Hessian of the Lagrangian from
+        the blocks declared with addHessianBlock(), along with the maps from each block to it.
+        This must be called after finalize(), and only when an exact Hessian is used, since
+        the default dense structure scales with ndvs**2.
+
+        Warnings
+        --------
+        This function should not need to be called by the user
+        """
+        blocks = self.hessBlocks
+        if len(blocks) == 0:
+            if self.ndvs > 1000:
+                warnings.warn(
+                    f"No Hessian sparsity was declared, so a dense Hessian is assumed for {self.ndvs} design variables. "
+                    + "Use addHessianBlock() to declare the nonzero blocks of the Hessian.",
+                    stacklevel=2,
+                )
+            # Dense lower triangle at the block level: one block for each pair of groups
+            names = list(self.variables.keys())
+            blocks = OrderedDict()
+            for i, dvRow in enumerate(names):
+                for dvCol in names[: i + 1]:
+                    blocks[(dvRow, dvCol)] = None
+
+        rowList = []
+        colList = []
+        blockInfo = {}
+        for (dvRow, dvCol), pattern in blocks.items():
+            for dvName in (dvRow, dvCol):
+                if dvName not in self.variables:
+                    raise KeyError(
+                        f"The design variable group '{dvName}' in Hessian block ('{dvRow}', '{dvCol}') does not exist."
+                    )
+            rowStart, rowEnd = self.dvOffset[dvRow][:2]
+            colStart, colEnd = self.dvOffset[dvCol][:2]
+            nRow = rowEnd - rowStart
+            nCol = colEnd - colStart
+
+            if pattern is None:
+                r = np.repeat(np.arange(nRow), nCol)
+                c = np.tile(np.arange(nCol), nRow)
+            else:
+                if tuple(pattern["shape"]) != (nRow, nCol):
+                    raise ValueError(
+                        f"The sparsity of Hessian block ('{dvRow}', '{dvCol}') has shape {tuple(pattern['shape'])}, "
+                        + f"but expected ({nRow}, {nCol})."
+                    )
+                r = np.asarray(pattern["coo"][IROW], dtype=int)
+                c = np.asarray(pattern["coo"][ICOL], dtype=int)
+
+            gRow = r + rowStart
+            gCol = c + colStart
+            if dvRow == dvCol:
+                # Keep a single entry from each symmetric pair: the lower one if declared, otherwise the upper one
+                declared = set(zip(r.tolist(), c.tolist(), strict=False))
+                keep = np.array(
+                    [ri >= ci or (ci, ri) not in declared for ri, ci in zip(r.tolist(), c.tolist(), strict=False)],
+                    dtype=bool,
+                )
+            else:
+                keep = np.ones(len(r), dtype=bool)
+            sel = np.nonzero(keep)[0]
+
+            # Map everything into the global lower triangle
+            lowRow = np.maximum(gRow[sel], gCol[sel])
+            lowCol = np.minimum(gRow[sel], gCol[sel])
+            rowList.append(lowRow)
+            colList.append(lowCol)
+            blockInfo[(dvRow, dvCol)] = {"rows": r, "cols": c, "shape": (nRow, nCol), "sel": sel}
+
+        allRows = np.concatenate(rowList) if rowList else np.zeros(0, dtype=int)
+        allCols = np.concatenate(colList) if colList else np.zeros(0, dtype=int)
+        keys = allRows.astype(np.int64) * max(self.ndvs, 1) + allCols
+        uniqueKeys, inverse = np.unique(keys, return_inverse=True)
+        self.hessRows = (uniqueKeys // max(self.ndvs, 1)).astype(int)
+        self.hessCols = (uniqueKeys % max(self.ndvs, 1)).astype(int)
+
+        # Destination of each selected entry of each block in the global values array
+        start = 0
+        for info in blockInfo.values():
+            n = len(info["sel"])
+            info["dst"] = inverse[start : start + n]
+            start += n
+        self._hessBlockMaps = blockInfo
+
+    def processHessian(self, H: dict) -> npt.NDArray[np.floating]:
+        """
+        Assemble the values of the user-space Hessian of the Lagrangian, returned by the user as a
+        nested dictionary of blocks, into the global lower-triangle structure (hessRows, hessCols).
+
+        Parameters
+        ----------
+        H : dict
+            Nested dictionary ``{dvRow: {dvCol: block}}`` of Hessian blocks.
+
+        Returns
+        -------
+        values : array
+            Hessian values in the global lower-triangle structure, in user space (unscaled).
+
+        Warnings
+        --------
+        This function should not need to be called by the user
+        """
+        if not isinstance(H, dict):
+            raise TypeError(
+                "The Hessian function must return a nested dictionary of Hessian blocks, {dvRow: {dvCol: block}}."
+            )
+        values = np.zeros(len(self.hessRows))
+        seen = set()
+        for dvRow, rowBlocks in H.items():
+            if dvRow not in self.variables:
+                raise KeyError(f"The design variable group '{dvRow}' returned in the Hessian does not exist.")
+            for dvCol, block in rowBlocks.items():
+                if dvCol not in self.variables:
+                    raise KeyError(f"The design variable group '{dvCol}' returned in the Hessian does not exist.")
+                if (dvRow, dvCol) in self._hessBlockMaps:
+                    key = (dvRow, dvCol)
+                    transpose = False
+                elif (dvCol, dvRow) in self._hessBlockMaps:
+                    key = (dvCol, dvRow)
+                    transpose = True
+                else:
+                    raise ValueError(
+                        f"The Hessian block ('{dvRow}', '{dvCol}') was returned, but it was not declared with addHessianBlock()."
+                    )
+                if key in seen:
+                    raise ValueError(
+                        f"The Hessian block ('{key[0]}', '{key[1]}') was returned more than once. "
+                        + "Return each pair of design variable groups in only one orientation."
+                    )
+                seen.add(key)
+                info = self._hessBlockMaps[key]
+                blockValues = self._extractHessianBlock(key, info, block, transpose)
+                np.add.at(values, info["dst"], blockValues[info["sel"]])
+        return values
+
+    @staticmethod
+    def _extractHessianBlock(key, info: dict, block, transpose: bool) -> npt.NDArray[np.floating]:
+        """
+        Return the values of a user-supplied Hessian block at the declared entries of that block.
+        """
+        nRow, nCol = info["shape"]
+        r = info["rows"]
+        c = info["cols"]
+        if isinstance(block, dict) or issparse(block):
+            coo = convertToCOO(block)
+            bRow = np.asarray(coo["coo"][IROW], dtype=int)
+            bCol = np.asarray(coo["coo"][ICOL], dtype=int)
+            bData = np.real(np.asarray(coo["coo"][IDATA])).astype(float)
+            shape = tuple(coo["shape"])
+            if transpose:
+                bRow, bCol = bCol, bRow
+                shape = shape[::-1]
+            if shape != (nRow, nCol) or len(bData) != len(r):
+                raise ValueError(
+                    f"The Hessian block ('{key[0]}', '{key[1]}') has shape {shape} with {len(bData)} nonzero entries, "
+                    + f"but the declared block has shape ({nRow}, {nCol}) with {len(r)} nonzero entries."
+                )
+            if np.array_equal(bRow, r) and np.array_equal(bCol, c):
+                return bData
+            # Same entries in a different order (e.g. a CSR block for a COO pattern): reorder them
+            declaredOrder = np.lexsort((c, r))
+            suppliedOrder = np.lexsort((bCol, bRow))
+            if not (
+                np.array_equal(r[declaredOrder], bRow[suppliedOrder])
+                and np.array_equal(c[declaredOrder], bCol[suppliedOrder])
+            ):
+                raise ValueError(
+                    f"The sparsity of the Hessian block ('{key[0]}', '{key[1]}') does not match the sparsity "
+                    + "declared with addHessianBlock()."
+                )
+            values = np.zeros(len(r))
+            values[declaredOrder] = bData[suppliedOrder]
+            return values
+
+        arr = np.real(np.atleast_2d(np.asarray(block)))
+        if transpose:
+            arr = arr.T
+        if arr.shape != (nRow, nCol):
+            raise ValueError(
+                f"The Hessian block ('{key[0]}', '{key[1]}') has shape {arr.shape}, but expected ({nRow}, {nCol})."
+            )
+        return arr[r, c].astype(float)
+
+    def processHessvec(self, hv: dict) -> npt.NDArray[np.floating]:
+        """
+        Convert a user-space Hessian-vector product, returned by the user as a dictionary keyed
+        by design variable group, to a flat array. Groups that are not returned are zero.
+
+        Warnings
+        --------
+        This function should not need to be called by the user
+        """
+        if not isinstance(hv, dict):
+            raise TypeError(
+                "The Hessian-vector product function must return a dictionary keyed by design variable group."
+            )
+        out = np.zeros(self.ndvs)
+        for dvGroup, val in hv.items():
+            if dvGroup not in self.variables:
+                raise KeyError(
+                    f"The design variable group '{dvGroup}' returned in the Hessian-vector product does not exist."
+                )
+            start, end = self.dvOffset[dvGroup][:2]
+            arr = np.real(np.atleast_1d(np.squeeze(np.asarray(val))))
+            if arr.size != end - start:
+                raise ValueError(
+                    f"The Hessian-vector product for '{dvGroup}' has {arr.size} entries, but expected {end - start}."
+                )
+            out[start:end] = arr
+        return out
+
+    def _mapMultipliersToUser(self, lam: npt.NDArray[np.floating]) -> Dict1DType:
+        """
+        Map the constraint multipliers of the optimizer, in optimizer ordering and scaling and using the
+        convention L = sigma*f + lam^T c, to user-space multipliers of the nonlinear constraints.
+
+        Unlike processContoDict(multipliers=True), entries that map to the same user constraint
+        (two one-sided constraints from a single two-sided one) are summed, as the Hessian requires.
+
+        Warnings
+        --------
+        This function should not need to be called by the user
+        """
+        if self.nCon == 0:
+            return {}
+        lamNatural = self._mapNaturalMultipliers(lam) * self.conScale
+        return {name: lamNatural[con.rs : con.re].copy() for name, con in self.constraints.items() if not con.linear}
+
+    def _mapNaturalMultipliers(self, lam: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+        """
+        Map the constraint multipliers of the optimizer to the natural constraint ordering, keeping the
+        optimizer scaling. This is used with the scaled, naturally ordered constraint Jacobian.
+        """
+        lamNatural = np.zeros(self.nCon)
+        if self.nCon > 0:
+            m = len(self.jacIndices)
+            np.add.at(lamNatural, self.jacIndices, self.fact * np.asarray(lam)[:m])
+        return lamNatural
+
+    def _mapHessianToOpt(self, values: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
+        """
+        Scale user-space Hessian values in the (hessRows, hessCols) structure to optimizer space.
+        """
+        return values * self.invXScale[self.hessRows] * self.invXScale[self.hessCols]
 
     def _mapObjGradtoOpt(self, gobj: npt.NDArray[np.floating]) -> npt.NDArray[np.floating]:
         gobj_return = np.copy(gobj)
