@@ -381,12 +381,8 @@ def convertToDense(mat: dict | spmatrix | npt.NDArray[np.floating]) -> npt.NDArr
 
     mat = convertToCSR(mat)
     newMat = np.zeros(mat["shape"])
-    data = mat["csr"][IDATA]
-    colInd = mat["csr"][ICOLIND]
-    rowp = mat["csr"][IROWP]
-    for i in range(mat["shape"][0]):
-        for j in range(rowp[i], rowp[i + 1]):
-            newMat[i, colInd[j]] = data[j]
+    rows = np.repeat(np.arange(mat["shape"][0]), np.diff(mat["csr"][IROWP]))
+    newMat[rows, mat["csr"][ICOLIND]] = mat["csr"][IDATA]
     return newMat
 
 
@@ -434,10 +430,8 @@ def scaleColumns(mat: dict, factor):
         raise ValueError("scaleColumns only works for CSR pyoptsparse matrix format")
     if mat["shape"][1] != len(factor):
         raise ValueError("Length of factor is incorrect")
-    for i in range(mat["shape"][0]):
-        iStart = mat["csr"][IROWP][i]
-        iEnd = mat["csr"][IROWP][i + 1]
-        mat["csr"][IDATA][iStart:iEnd] *= factor[mat["csr"][ICOLIND][iStart:iEnd]]
+    data = mat["csr"][IDATA]
+    data *= factor[mat["csr"][ICOLIND]]
 
 
 def scaleRows(mat: dict, factor):
@@ -450,10 +444,9 @@ def scaleRows(mat: dict, factor):
         raise ValueError("scaleRows only works for CSR pyoptsparse matrix format")
     if mat["shape"][0] != len(factor):
         raise ValueError("Length of factor is incorrect")
-    for i in range(mat["shape"][0]):
-        iStart = mat["csr"][IROWP][i]
-        iEnd = mat["csr"][IROWP][i + 1]
-        mat["csr"][IDATA][iStart:iEnd] *= factor[i]
+    data = mat["csr"][IDATA]
+    # Repeat each row's factor for every nonzero in that row
+    data *= np.repeat(factor, np.diff(mat["csr"][IROWP]))
 
 
 def extractRows(mat: dict, indices):
@@ -478,22 +471,19 @@ def extractRows(mat: dict, indices):
     data = mat["csr"][IDATA]
     m = mat["shape"][1]
     nn = len(indices)
-    nrowp = np.zeros(nn + 1, "intc")
+    indices = np.asarray(indices, dtype=int)
 
     # Count up the size of everything
-    size = 0
-    for i in range(nn):
-        size += rowp[indices[i] + 1] - rowp[indices[i]]
-        nrowp[i + 1] = size
+    rowSizes = rowp[indices + 1] - rowp[indices]
+    nrowp = np.zeros(nn + 1, "intc")
+    nrowp[1:] = np.cumsum(rowSizes)
 
-    # Create the new columns and data arrays
-    ncols = np.zeros(size, "intc")
-    ndata = np.zeros(size, dtype=type(data[0]))
-
-    # Re-indices the new columns
-    for i in range(nn):
-        ncols[nrowp[i] : nrowp[i + 1]] = cols[rowp[indices[i]] : rowp[indices[i] + 1]]
-        ndata[nrowp[i] : nrowp[i + 1]] = data[rowp[indices[i]] : rowp[indices[i] + 1]]
+    # Each row is copied as a block, so its entries all shift by the same amount
+    # between the original and new arrays
+    shift = rowp[indices] - nrowp[:-1]
+    idx = np.arange(nrowp[-1]) + np.repeat(shift, rowSizes)
+    ncols = cols[idx].astype("intc")
+    ndata = data[idx]
 
     return {"csr": [nrowp, ncols, ndata], "shape": [nn, m]}
 

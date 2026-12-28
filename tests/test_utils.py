@@ -280,6 +280,15 @@ class TestExtractRows(unittest.TestCase):
         assert_allclose(convertToDense(sub), _DENSE[[0, 2], :])
         self.assertEqual(sub["shape"], [2, 3])
 
+    def test_extract_rows(self):
+        """Check rows that are out of order, repeated (as for two-sided constraints), or empty."""
+        dense = np.vstack([_DENSE, np.zeros(3)])
+        csr = {"csr": [np.array([0, 2, 3, 5, 5]), np.array([0, 2, 1, 0, 2]), np.arange(1.0, 6.0)], "shape": [4, 3]}
+        indices = [3, 2, 0, 3, 2]
+        sub = extractRows(csr, indices)
+        assert_allclose(convertToDense(sub), dense[indices])
+        assert_array_equal(convertToCOO(sub)["coo"][0], [1, 1, 2, 2, 4, 4])
+
 
 class TestBroadcastToArray(unittest.TestCase):
     def test_scalar_broadcast(self):
